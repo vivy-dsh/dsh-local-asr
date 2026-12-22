@@ -4,9 +4,10 @@
 //   - 只认 `asr` 段，不碰文件里的其他键；
 //   - 写入走「同目录临时文件 + rename」，避免半个文件；
 //   - 磁盘上的值先解析、再规范化，坏配置报错但**保留原文件**。
-import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
+import { renameSyncWithRetry } from './rename-retry.mjs'
 
 const LIMIT_DEFAULTS = { maxSeconds: 120, maxBytes: 8 * 1024 * 1024, maxPerMinute: 6, maxPerHour: 120 }
 const CACHE_DEFAULTS = { enabled: true, maxEntries: 200 }
@@ -165,7 +166,7 @@ export function createConfigStore(stateDir) {
       const tmp = `${file}.${randomUUID()}.tmp`
       try {
         writeFileSync(tmp, `${JSON.stringify({ ...disk, asr: next }, null, 2)}\n`, { flag: 'wx', mode: 0o600 })
-        renameSync(tmp, file)
+        renameSyncWithRetry(tmp, file)
       } catch (error) {
         try { unlinkSync(tmp) } catch {}
         throw error

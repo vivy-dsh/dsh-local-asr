@@ -5,9 +5,10 @@
 //   - 配置与限流决定能不能做；
 //   - 内容寻址缓存决定是不是可以不做。
 // 面板 API 与内部 API 都只调这里的方法，不自己碰状态目录。
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join, extname, isAbsolute } from 'node:path'
 import { randomUUID } from 'node:crypto'
+import { renameSyncWithRetry } from './rename-retry.mjs'
 import { AudioInputError, fingerprint, inspectWave, normalizeWave, writeTempWave } from './audio.mjs'
 import { AsrError, toAsrError } from './errors.mjs'
 import { UnknownEngineError } from './engine-registry.mjs'
@@ -29,7 +30,7 @@ function writeJson(file, value) {
   const tmp = `${file}.${randomUUID()}.tmp`
   try {
     writeFileSync(tmp, `${JSON.stringify(value)}\n`, { mode: 0o600 })
-    renameSync(tmp, file)
+    renameSyncWithRetry(tmp, file)
   } catch (error) { try { unlinkSync(tmp) } catch {}; throw error }
 }
 

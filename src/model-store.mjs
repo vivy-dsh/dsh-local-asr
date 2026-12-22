@@ -3,9 +3,10 @@
 // 与语音包的区别：语音包是「一个目录里塞一整套运行时」，识别模型是「几个可校验的大文件」。
 // 所以这里不做解压、不做 venv，只做三件事：查清单、按 sha256 校验、缺什么下什么。
 import { createHash } from 'node:crypto'
-import { closeSync, createWriteStream, existsSync, mkdirSync, openSync, readFileSync, readSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { closeSync, createWriteStream, existsSync, mkdirSync, openSync, readFileSync, readSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { renameSyncWithRetry } from './rename-retry.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 export const MANIFEST_FILE = join(HERE, '..', 'assets', 'models.json')
@@ -164,7 +165,7 @@ export function createModelStore(stateDir, { getOrigins = () => null, fetchImpl 
         const digest = hash.digest('hex')
         if (received !== asset.bytes) throw new Error(`下载大小不符（${received} != ${asset.bytes}）`)
         if (digest !== asset.sha256) throw new Error('sha256 校验失败')
-        renameSync(part, target)
+        renameSyncWithRetry(part, target)
         return { url, bytes: received, sha256: digest }
       } catch (error) {
         rmQuiet(part)
