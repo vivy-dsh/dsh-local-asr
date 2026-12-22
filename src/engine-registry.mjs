@@ -11,6 +11,9 @@
  * @property {() => object} status            就绪度快照（不得触发重活，比如拉起子进程）
  * @property {(options?: object) => Promise<object>} prepare   准备资产（幂等）
  * @property {(request: object) => Promise<object>} transcribe 识别一次
+ * @property {(options?: { language?: string, onEvent?: (event: object) => void }) => { push(samples: Float32Array): void, finish(): Promise<{ text: string }>, cancel(): void }} [openStream]
+ *   可选：流式会话。onEvent 回调 `{ type:'partial', text }` / `{ type:'final', index, text }` / `{ type:'ready' }`。
+ *   只有本机引擎（SenseVoice）实现它；云端引擎不实现，service 遇到不支持流式的引擎会明确报错而不是转云端。
  * @property {() => Promise<void>} [dispose]
  */
 

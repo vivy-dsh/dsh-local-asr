@@ -56,9 +56,25 @@ export function assetsFor(manifest, engineId, precision) {
   const precisionEntry = engine.precisions?.[precision]
   if (!precisionEntry) throw new ModelManifestError(`引擎 ${engineId} 没有精度 ${precision}`)
   const entries = []
-  for (const [name, asset] of Object.entries(engine.shared ?? {})) entries.push({ name, asset: assertAsset(`${engineId}.shared.${name}`, asset) })
-  for (const [name, asset] of Object.entries(precisionEntry)) entries.push({ name, asset: assertAsset(`${engineId}.${precision}.${name}`, asset) })
+  for (const [name, asset] of Object.entries(engine.shared ?? {})) entries.push({ name, asset: assertAsset(`${engineId}.shared.${name}`, asset), fileName: fileNameOf(name, asset) })
+  for (const [name, asset] of Object.entries(precisionEntry)) entries.push({ name, asset: assertAsset(`${engineId}.${precision}.${name}`, asset), fileName: fileNameOf(name, asset) })
+  // 流式 partial 用的附属模型（streaming.shared / streaming.precisions[precision]）：与主模型一起准备、
+  // 一起校验；名字前缀 stream- 避免与主模型文件重名。清单里没有 streaming 段就什么都不加。
+  const streaming = engine.streaming
+  if (streaming && typeof streaming === 'object') {
+    for (const [name, asset] of Object.entries(streaming.shared ?? {})) entries.push({ name: `stream-${name}`, asset: assertAsset(`${engineId}.streaming.shared.${name}`, asset), fileName: fileNameOf(`stream-${name}`, asset) })
+    for (const [name, asset] of Object.entries(streaming.precisions?.[precision] ?? {})) entries.push({ name: `stream-${name}`, asset: assertAsset(`${engineId}.streaming.${precision}.${name}`, asset), fileName: fileNameOf(`stream-${name}`, asset) })
+  }
   return entries
+}
+
+/**
+ * 落盘文件名。清单里主模型与流式模型都可能有 `tokens.txt` 这类同名文件，放进同一个目录会互相覆盖，
+ * 所以流式资产的落盘名一律加 `stream-` 前缀（与逻辑名一致，便于排查）。
+ */
+function fileNameOf(name, asset) {
+  const base = String(asset.path).split('/').pop()
+  return name.startsWith('stream-') && !base.startsWith('stream-') ? `stream-${base}` : base
 }
 
 function fileSha256(file) {
@@ -100,8 +116,8 @@ export function createModelStore(stateDir, { getOrigins = () => null, fetchImpl 
     const dir = dirFor(engineId, precision)
     let ready = null
     try { ready = JSON.parse(readFileSync(readyFile(engineId, precision), 'utf8')) } catch {}
-    const files = entries.map(({ name, asset, file: _file }) => {
-      const file = join(dir, asset.path.split('/').pop())
+    const files = entries.map(({ name, asset, fileName }) => {
+      const file = join(dir, fileName)
       const present = existsSync(file)
       const bytes = present ? statSync(file).size : 0
       const sizeOk = present && bytes === asset.bytes
@@ -174,9 +190,9 @@ export function createModelStore(stateDir, { getOrigins = () => null, fetchImpl 
     const pending = entries.filter(({ name }) => before.files.find(item => item.name === name)?.verified !== true)
     const total = before.files.reduce((sum, item) => sum + item.expectedBytes, 0)
     let base = before.files.reduce((sum, item) => sum + (item.verified ? item.expectedBytes : 0), 0)
-    for (const { name, asset } of pending) {
+    for (const { name, asset, fileName } of pending) {
       signal?.throwIfAborted?.()
-      const file = join(dir, asset.path.split('/').pop())
+      const file = join(dir, fileName)
       onProgress?.({ phase: 'download', file: name, expectedBytes: asset.bytes, receivedAll: base, totalAll: total })
       await downloadOne(asset, file, { origins, signal, onProgress, name, totals: { base, total } })
       base += asset.bytes

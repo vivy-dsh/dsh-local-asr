@@ -45,6 +45,9 @@ export function createWorkerHost({ inferenceConfig, idleTimeoutMs = 0, maxPendin
   let idleTimer = null
   let stopping = false
   const inflight = new Map()
+  // 流式会话：streamId → { onEvent }。它们不算在 inflight 里（不占 transcribe 队列槽），
+  // 但算「活跃工作」：有流在跑时不做空闲回收，免得把正在听的会话掐了。
+  const streams = new Map()
   const logLines = []
 
   const log = (level, message) => {
@@ -53,7 +56,7 @@ export function createWorkerHost({ inferenceConfig, idleTimeoutMs = 0, maxPendin
     if (level === 'error') logger?.warn?.(`[asr] ${message}`)
   }
 
-  const pendingCount = () => inflight.size
+  const pendingCount = () => inflight.size + streams.size
 
   const clearIdle = () => { if (idleTimer) { clearTimeout(idleTimer); idleTimer = null } }
 
@@ -70,6 +73,10 @@ export function createWorkerHost({ inferenceConfig, idleTimeoutMs = 0, maxPendin
       entry.reject(error)
     }
     inflight.clear()
+    for (const [, stream] of streams) {
+      try { stream.onEvent({ type: 'stream-error', streamId: stream.streamId, message: String(error?.message ?? error), code: error?.code ?? 'ASR_WORKER_UNAVAILABLE' }) } catch {}
+    }
+    streams.clear()
   }
 
   function handleLine(line) {
@@ -77,6 +84,14 @@ export function createWorkerHost({ inferenceConfig, idleTimeoutMs = 0, maxPendin
     try { message = JSON.parse(line) } catch { log('warn', '忽略无法解析的子进程输出'); return }
     if (message.type === 'ready') { log('info', `识别引擎已加载（${message.model}，${message.loadMs}ms，sherpa ${message.version} / ort ${message.onnxruntime}）`); return }
     if (message.type === 'log') { log(message.level ?? 'info', String(message.message ?? '')); return }
+    if (typeof message.streamId === 'string' && (message.type === 'stream-partial' || message.type === 'stream-final' || message.type === 'stream-ready' || message.type === 'stream-error' || message.type === 'stream-finished')) {
+      const stream = streams.get(message.streamId)
+      if (stream) {
+        try { stream.onEvent(message) } catch (error) { log('warn', `流式事件处理失败：${error?.message ?? error}`) }
+      }
+      if (message.type === 'stream-finished' || message.type === 'stream-error') streams.delete(message.streamId)
+      return
+    }
     const entry = message.id ? inflight.get(message.id) : null
     if (!entry) { if (message.fatal) { failAll(new WorkerUnavailableError(String(message.message ?? '识别进程不可用'))); } return }
     clearTimeout(entry.timer)
@@ -185,6 +200,47 @@ export function createWorkerHost({ inferenceConfig, idleTimeoutMs = 0, maxPendin
     })
   }
 
+  /**
+   * 打开一个流式会话：子进程侧 `stream-open` 建会话，`stream-audio` 逐块喂 16k Float32 PCM。
+   * 事件（stream-partial / stream-final / stream-finished / stream-error）按 streamId 路由给 onEvent。
+   * @returns `{ streamId, push(Float32Array), finish(), cancel() }`
+   */
+  async function openStream({ language = 'auto', onEvent = () => {} } = {}) {
+    await start()
+    if (!child) throw new WorkerUnavailableError('识别进程当前不可用，请重试', 'ASR_WORKER_EXITED')
+    const streamId = randomUUID()
+    const target = child
+    streams.set(streamId, { streamId, onEvent })
+    clearIdle()
+    try {
+      target.stdin.write(`${JSON.stringify({ type: 'stream-open', streamId, language })}\n`)
+    } catch (error) {
+      streams.delete(streamId)
+      throw new WorkerUnavailableError(`无法发送流式请求：${error?.message ?? error}`)
+    }
+    const send = message => {
+      if (child !== target) throw new WorkerUnavailableError('识别进程当前不可用，请重试', 'ASR_WORKER_EXITED')
+      target.stdin.write(`${JSON.stringify(message)}\n`)
+    }
+    return {
+      streamId,
+      push(samples) {
+        if (!streams.has(streamId)) return
+        send({ type: 'stream-audio', streamId, pcm: Buffer.from(samples.buffer, samples.byteOffset, samples.byteLength).toString('base64') })
+      },
+      finish() {
+        if (!streams.has(streamId)) return
+        try { send({ type: 'stream-finish', streamId }) } catch {}
+      },
+      cancel() {
+        if (!streams.has(streamId)) return
+        try { send({ type: 'stream-cancel', streamId }) } catch {}
+        streams.delete(streamId)
+        armIdle()
+      },
+    }
+  }
+
   /** 停掉子进程（空闲回收或插件卸载时调用）。 */
   function stop() {
     clearIdle()
@@ -202,12 +258,14 @@ export function createWorkerHost({ inferenceConfig, idleTimeoutMs = 0, maxPendin
   return {
     start,
     transcribe,
+    openStream,
     stop,
     status: () => ({
       running: Boolean(child),
       ready: Boolean(readyInfo),
       pid: child?.pid ?? null,
       pending: pendingCount(),
+      streams: streams.size,
       idleTimeoutMs,
       maxPending,
       info: readyInfo,

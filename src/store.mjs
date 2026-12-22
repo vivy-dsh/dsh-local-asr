@@ -25,10 +25,21 @@ const SENSEVOICE_DEFAULTS = {
   modelSources: null,
 }
 const UI_DEFAULTS = { language: 'auto' }
+// 流式会话（实时语音输入）：与单次 transcribe 配额分开记，常开麦不会撞 6 次/分的墙。
+const STREAMING_DEFAULTS = {
+  enabled: true,
+  partial: true,
+  localAgreement: 2,
+  endpointSilenceSeconds: 0.35,
+  minSpeechSeconds: 0.25,
+  maxPartialIntervalMs: 150,
+  maxPerMinute: 60,
+  maxPerHour: 600,
+}
 
-// 默认引擎是世界网关（千问）：不用先下几百 MB 模型，填一把 key 就能识别。
-// 旧配置里已经写了 engine 的照旧生效，面板里随时能换回本机 SenseVoice。
-export const ASR_DEFAULTS = { enabled: true, engine: 'gateway' }
+// 默认引擎是本地 SenseVoice：流式会话要「不整句上传」就必须本机识别。
+// 旧配置里已经写了 engine 的照旧生效，面板里随时能换到世界网关。
+export const ASR_DEFAULTS = { enabled: true, engine: 'sensevoice' }
 
 /** 非负整数（含 0 = 不限）；非法值回落到默认，不因一个手滑把插件打挂。 */
 function nonNegative(value, fallback) {
@@ -57,6 +68,7 @@ export function normalizeAsr(input) {
   const limits = raw.limits && typeof raw.limits === 'object' ? raw.limits : {}
   const cache = raw.cache && typeof raw.cache === 'object' ? raw.cache : {}
   const sensevoice = raw.sensevoice && typeof raw.sensevoice === 'object' ? raw.sensevoice : {}
+  const streaming = raw.streaming && typeof raw.streaming === 'object' ? raw.streaming : {}
   const ui = raw.ui && typeof raw.ui === 'object' ? raw.ui : {}
   const precision = sensevoice.precision === 'fp32' ? 'fp32' : SENSEVOICE_DEFAULTS.precision
   const engine = typeof raw.engine === 'string' && raw.engine.trim() !== '' ? raw.engine.trim() : ASR_DEFAULTS.engine
@@ -88,6 +100,16 @@ export function normalizeAsr(input) {
       maxPending: positive(sensevoice.maxPending, SENSEVOICE_DEFAULTS.maxPending),
       modelSources: stringList(sensevoice.modelSources),
     },
+    streaming: {
+      enabled: bool(streaming.enabled, STREAMING_DEFAULTS.enabled),
+      partial: bool(streaming.partial, STREAMING_DEFAULTS.partial),
+      localAgreement: Math.max(0, Math.min(4, (() => { const raw = streaming.localAgreement; if (raw === undefined || raw === null || raw === '' || !Number.isFinite(Number(raw))) return STREAMING_DEFAULTS.localAgreement; return Math.floor(Number(raw)) })())),
+      endpointSilenceSeconds: positive(streaming.endpointSilenceSeconds, STREAMING_DEFAULTS.endpointSilenceSeconds),
+      minSpeechSeconds: positive(streaming.minSpeechSeconds, STREAMING_DEFAULTS.minSpeechSeconds),
+      maxPartialIntervalMs: positive(streaming.maxPartialIntervalMs, STREAMING_DEFAULTS.maxPartialIntervalMs),
+      maxPerMinute: nonNegative(streaming.maxPerMinute, STREAMING_DEFAULTS.maxPerMinute),
+      maxPerHour: nonNegative(streaming.maxPerHour, STREAMING_DEFAULTS.maxPerHour),
+    },
     ui: {
       language: typeof ui.language === 'string' && ui.language.trim() !== '' ? ui.language.trim() : UI_DEFAULTS.language,
     },
@@ -98,7 +120,7 @@ export function normalizeAsr(input) {
 function validateAsr(value) {
   if (value == null) return {}
   if (typeof value !== 'object' || Array.isArray(value)) throw new Error('ASR 配置无效（asr 必须是对象），已保留原文件')
-  for (const key of ['limits', 'cache', 'sensevoice', 'ui']) {
+  for (const key of ['limits', 'cache', 'sensevoice', 'streaming', 'ui']) {
     const section = value[key]
     if (section != null && (typeof section !== 'object' || Array.isArray(section))) throw new Error(`ASR 配置无效（asr.${key} 必须是对象），已保留原文件`)
   }
@@ -138,7 +160,7 @@ export function createConfigStore(stateDir) {
     save(patch) {
       const disk = readDisk()
       validateAsr(disk.asr)
-      const next = normalizeAsr({ ...(disk.asr ?? {}), ...(patch ?? {}), limits: { ...((disk.asr ?? {}).limits ?? {}), ...(patch?.limits ?? {}) }, cache: { ...((disk.asr ?? {}).cache ?? {}), ...(patch?.cache ?? {}) }, sensevoice: { ...((disk.asr ?? {}).sensevoice ?? {}), ...(patch?.sensevoice ?? {}) }, ui: { ...((disk.asr ?? {}).ui ?? {}), ...(patch?.ui ?? {}) } })
+      const next = normalizeAsr({ ...(disk.asr ?? {}), ...(patch ?? {}), limits: { ...((disk.asr ?? {}).limits ?? {}), ...(patch?.limits ?? {}) }, cache: { ...((disk.asr ?? {}).cache ?? {}), ...(patch?.cache ?? {}) }, sensevoice: { ...((disk.asr ?? {}).sensevoice ?? {}), ...(patch?.sensevoice ?? {}) }, streaming: { ...((disk.asr ?? {}).streaming ?? {}), ...(patch?.streaming ?? {}) }, ui: { ...((disk.asr ?? {}).ui ?? {}), ...(patch?.ui ?? {}) } })
       mkdirSync(stateDir, { recursive: true, mode: 0o700 })
       const tmp = `${file}.${randomUUID()}.tmp`
       try {

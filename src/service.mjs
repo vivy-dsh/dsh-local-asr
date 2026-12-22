@@ -120,6 +120,100 @@ export function createAsrService({ stateDir, configStore, engines, engine, logge
     writeJson(ledgerFile, { times: times.slice(-2000) })
   }
 
+  // ── 流式会话账本：与单次 transcribe 分开，常开麦不撞 6 次/分 ──────────────
+  const streamLedgerFile = join(dataDir, 'stream-ledger.json')
+  const readStreamLedger = () => {
+    const raw = readJson(streamLedgerFile, { times: [] })
+    const times = Array.isArray(raw?.times) ? raw.times.filter(value => Number.isFinite(value)) : []
+    const now = Date.now()
+    return times.filter(value => now - value < RATE_WINDOW_MS.hour)
+  }
+  function streamBudgetStatus() {
+    const times = readStreamLedger()
+    const now = Date.now()
+    const { maxPerMinute, maxPerHour } = config().streaming
+    return { inMinute: times.filter(value => now - value < RATE_WINDOW_MS.minute).length, inHour: times.length, limits: { maxPerMinute, maxPerHour } }
+  }
+  function streamBudgetCheck() {
+    const times = readStreamLedger()
+    const now = Date.now()
+    const { maxPerMinute, maxPerHour } = config().streaming
+    if (maxPerMinute > 0 && times.filter(value => now - value < RATE_WINDOW_MS.minute).length >= maxPerMinute) {
+      throw new AsrError(`实时识别太频繁（每分钟上限 ${maxPerMinute} 次）`, { code: 'ASR_RATE_LIMITED', hint: '稍后再试，或在面板调大实时识别的频率上限', status: 429 })
+    }
+    if (maxPerHour > 0 && times.length >= maxPerHour) {
+      throw new AsrError(`本小时实时识别次数已达上限（${maxPerHour} 次）`, { code: 'ASR_RATE_LIMITED', hint: '稍后再试，或在面板调大频率上限', status: 429 })
+    }
+  }
+  function streamBudgetCommit() {
+    writeJson(streamLedgerFile, { times: [...readStreamLedger(), Date.now()].slice(-5000) })
+  }
+
+  /**
+   * 打开一个流式识别会话（实时语音输入用）。
+   * 只走当前引擎的本地流式接口：当前引擎不是本地引擎（例如 gateway）时明确报错，
+   * 不偷偷换成云端——「不整句上传」是这条路径的契约。
+   */
+  function openStream({ language, source = 'voice-session', sessionId = null, onEvent = () => {} } = {}) {
+    const current = config()
+    if (!current.enabled) throw new AsrError('语音识别已关闭', { code: 'ASR_DISABLED', hint: '在语音识别面板打开总开关', status: 503 })
+    if (!current.streaming.enabled) throw new AsrError('实时识别已关闭', { code: 'ASR_STREAM_DISABLED', hint: '在配置里把 streaming.enabled 打开', status: 503 })
+    const target = activeEngine()
+    if (typeof target.openStream !== 'function') {
+      throw new AsrError(`${target.info.name} 不支持流式识别`, { code: 'ASR_STREAM_UNSUPPORTED', hint: '把识别引擎切回本地 SenseVoice，或下载本地模型', status: 409 })
+    }
+    const snapshot = target.status?.() ?? {}
+    if (snapshot.ready !== true) {
+      throw new AsrError('本地识别模型还没准备好（实时语音需要本地 SenseVoice）', { code: 'ASR_MODEL_MISSING', hint: '在语音识别面板点「下载并准备」，或先调 /dsh-asr/api/asr/prepare', status: 503 })
+    }
+    streamBudgetCheck()
+    const hint = current.ui.language
+    const requested = typeof language === 'string' && language !== '' ? language : hint
+    const chosen = target.info.languages.includes(requested) ? requested : 'auto'
+    let audioSeconds = 0
+    let finals = 0
+    let partials = 0
+    let finishedAt = null
+    let failedCode = null
+    const started = Date.now()
+    const session = target.openStream({
+      language: chosen,
+      onEvent: event => {
+        if (event?.type === 'final') finals += 1
+        if (event?.type === 'partial') partials += 1
+        // 只把 partial/final 交给上层：ready/finished/error 是内部生命周期。
+        if (event?.type === 'partial' || event?.type === 'final') {
+          try { onEvent(event) } catch (error) { logger?.warn?.(`[asr] 流式事件处理失败：${error?.message ?? error}`) }
+        }
+      },
+    })
+    const finishAudit = () => {
+      if (finishedAt !== null) return
+      finishedAt = Date.now()
+      try { streamBudgetCommit() } catch {}
+      audit({ source, engine: target.info.id, stream: true, sessionId: sessionId ? String(sessionId).slice(0, 64) : null, audioSeconds, finals, partials, elapsedMs: finishedAt - started, ok: failedCode === null, ...(failedCode ? { code: failedCode } : {}) })
+    }
+    const safe = {
+      push(samples) {
+        if (samples && samples.length) audioSeconds += samples.length / 16000
+        session.push(samples)
+      },
+      async finish() {
+        try { return await session.finish() } catch (error) { failedCode = error?.code ?? 'ASR_STREAM_FAILED'; throw error } finally { finishAudit() }
+      },
+      cancel() {
+        if (finishedAt !== null) return
+        session.cancel()
+        finishAudit()
+      },
+    }
+    return safe
+  }
+
+  function streamStatus() {
+    return { ok: true, streaming: config().streaming, budget: streamBudgetStatus() }
+  }
+
   // ── 识别缓存：按音频内容寻址，重复上传不重复推理 ────────────────────────
   const cacheFile = key => join(cacheDir, `${key}.json`)
 
@@ -179,12 +273,13 @@ export function createAsrService({ stateDir, configStore, engines, engine, logge
       language: current.ui.language,
       limits: { maxSeconds: current.limits.maxSeconds, maxBytes: current.limits.maxBytes, maxPerMinute: current.limits.maxPerMinute, maxPerHour: current.limits.maxPerHour },
       cache: current.cache,
+      streaming: current.streaming,
     }
   }
 
   function rules() {
     const current = config()
-    return { ok: true, ...current, engines: engines.list().map(item => ({ id: item.info.id, name: item.info.name, ready: (() => { try { return item.status().ready === true } catch { return false } })() })), budget: budgetStatus(), routes: { stateDir, cacheDir, tmpDir, auditFile } }
+    return { ok: true, ...current, engines: engines.list().map(item => ({ id: item.info.id, name: item.info.name, ready: (() => { try { return item.status().ready === true } catch { return false } })(), streaming: (() => { try { return typeof item.openStream === 'function' && item.status().streaming?.enabled === true } catch { return false } })() })), budget: budgetStatus(), streamBudget: streamBudgetStatus(), routes: { stateDir, cacheDir, tmpDir, auditFile } }
   }
 
   function saveRules(patch) {
@@ -385,6 +480,8 @@ export function createAsrService({ stateDir, configStore, engines, engine, logge
       prepareStatus,
       cancelPrepare,
       transcribe,
+      openStream,
+      streamStatus,
       status,
       selfCheck,
       budgetStatus,

@@ -45,6 +45,7 @@ export function registerAsrHttp(ctx, service, { logger = null } = {}) {
       if (req.method === 'GET' && url.pathname === `${prefix}/asr/catalog`) return send(res, 200, service.catalog())
       if (req.method === 'GET' && url.pathname === `${prefix}/asr/rules`) return send(res, 200, service.rules())
       if (req.method === 'GET' && url.pathname === `${prefix}/asr/status`) return send(res, 200, service.status())
+      if (req.method === 'GET' && url.pathname === `${prefix}/asr/stream/status`) return send(res, 200, service.streamStatus())
       if (req.method === 'GET' && url.pathname === `${prefix}/asr/prepare`) return send(res, 200, service.prepareStatus())
       if (req.method === 'GET' && url.pathname === `${prefix}/asr/audit`) {
         const raw = url.searchParams.get('limit')
