@@ -36,10 +36,15 @@ export function registerAsrHttp(ctx, service, { logger = null } = {}) {
       try { same = new URL(req.headers.origin).host.toLowerCase() === String(req.headers.host).toLowerCase() } catch {}
       if (!same) return fail(403, 'ORIGIN_REJECTED', '跨站请求被拒绝', '在 DSH 面板内重试')
     }
+    /* DSH 0.3 authorizes via the webserver/authorize hook before handlers; keep the legacy requestRejection check only when the old API is composed. */
     const conn = ctx.get('connection')
-    if (!conn || typeof conn.requestRejection !== 'function') return fail(503, 'AUTH_UNAVAILABLE', '会话验证不可用', '检查 DSH 连接服务')
-    const rejection = conn.requestRejection(req)
-    if (rejection !== undefined && rejection !== null && rejection !== false) return fail(typeof rejection === 'number' ? rejection : 403, 'AUTH_REJECTED', '会话未通过验证', '重新打开本地面板链接')
+    /* Fail closed only when the service is absent; DSH 0.3 keeps it present and
+       delegates authentication to the webserver/authorize hook. */
+    if (conn == null) return fail(503, 'AUTH_UNAVAILABLE', '会话验证不可用', '检查 DSH 连接服务')
+    if (typeof conn.requestRejection === 'function') {
+      const rejection = conn.requestRejection(req)
+      if (rejection !== undefined && rejection !== null && rejection !== false) return fail(typeof rejection === 'number' ? rejection : 403, 'AUTH_REJECTED', '会话未通过验证', '重新打开本地面板链接')
+    }
     const url = new URL(req.url, 'http://127.0.0.1')
     try {
       if (req.method === 'GET' && url.pathname === `${prefix}/asr/catalog`) return send(res, 200, service.catalog())
